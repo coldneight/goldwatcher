@@ -1,6 +1,6 @@
 [package]
 name = "gold-watcher"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.89"
 description = "金瞳 GoldWatcher - 全球黄金市场实时监控与开收盘/价格告警工具"
@@ -13,9 +13,11 @@ egui = "0.32.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 chrono = { version = "0.4", features = ["serde", "clock"] }
+chrono-tz = "0.10"
 directories = "6"
 notify-rust = "4.11"
 image = { version = "0.25", default-features = false, features = ["png"] }
+regex = "1"
 
 [target.'cfg(not(target_os = "windows"))'.dependencies]
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls", "gzip"] }

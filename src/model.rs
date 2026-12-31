@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use chrono::{DateTime, Datelike, FixedOffset, Local, TimeZone, Timelike, Utc, Weekday};
+use chrono::{DateTime, FixedOffset, Local, NaiveDate, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 
 pub const TROY_OUNCE_GRAMS: f64 = 31.103_476_8;
@@ -105,32 +105,10 @@ impl MarketId {
         }
     }
 
-    pub fn is_open(self, now: DateTime<FixedOffset>) -> bool {
-        let weekday = now.weekday();
-        let mins = now.hour() * 60 + now.minute();
-        match self {
-            Self::London => !matches!(weekday, Weekday::Sat | Weekday::Sun),
-            Self::NewYork => {
-                // CME Globex is effectively open Sunday evening through Friday
-                // evening, with a one-hour daily maintenance window.
-                let maintenance = (5 * 60..6 * 60).contains(&mins);
-                match weekday {
-                    Weekday::Sat => mins < 5 * 60,
-                    Weekday::Sun => false,
-                    _ => !maintenance,
-                }
-            }
-            Self::Shanghai | Self::ShanghaiTd | Self::Shfe => {
-                let day_session = (9 * 60..=15 * 60 + 30).contains(&mins);
-                let night_session = mins >= 20 * 60;
-                let early_session = mins <= 2 * 60 + 30;
-                match weekday {
-                    Weekday::Sat => early_session,
-                    Weekday::Sun => false,
-                    _ => day_session || night_session || early_session,
-                }
-            }
-        }
+    /// Whether the market is trading, taking exchange holidays and session
+    /// exceptions into account when available.
+    pub fn is_open_with(self, now: DateTime<FixedOffset>, calendar: Option<&CalendarBook>) -> bool {
+        crate::schedule::market_open(self, now, calendar)
     }
 
     pub fn fmt_price(self, value: f64) -> String {
@@ -203,58 +181,259 @@ impl SessionId {
 
     pub const fn schedule_text(self) -> &'static str {
         match self {
-            Self::London => "15:00–24:00",
-            Self::NewYork => "06:00–次日 05:00",
-            Self::ShanghaiDay => "09:00–15:30",
-            Self::ShanghaiNight => "20:00–次日 02:30",
-            Self::TokyoDay => "08:00–14:15",
-            Self::TokyoNight => "16:00–次日 05:00",
-            Self::India => "11:30–次日 02:00",
-            Self::Dubai => "11:00–次日 03:00",
+            Self::London => "08:00–17:00 伦敦时间",
+            Self::NewYork => "17:00–次日 16:00 芝加哥时间",
+            Self::ShanghaiDay => "09:00–15:30 北京时间",
+            Self::ShanghaiNight => "20:00–次日 02:30 北京时间",
+            Self::TokyoDay => "08:45–15:45 东京时间",
+            Self::TokyoNight => "17:00–次日 06:00 东京时间",
+            Self::India => "09:00–23:30 印度时间",
+            Self::Dubai => "07:00–23:55 迪拜时间",
         }
     }
 
     pub const fn description(self) -> &'static str {
         match self {
-            Self::London => "伦敦金市交易时段（北京时间，参考）",
-            Self::NewYork => "COMEX 电子盘交易时段（北京时间，参考）",
-            Self::ShanghaiDay => "上海黄金交易所日盘",
-            Self::ShanghaiNight => "上海黄金交易所夜盘",
-            Self::TokyoDay => "东京 TOCOM 日盘",
-            Self::TokyoNight => "东京 TOCOM 夜盘",
-            Self::India => "印度 MCX 黄金交易时段",
-            Self::Dubai => "迪拜 DGCX 黄金交易时段",
+            Self::London => "伦敦金市交易时段（伦敦时间）",
+            Self::NewYork => "COMEX 电子盘交易时段（芝加哥时间）",
+            Self::ShanghaiDay => "上海黄金交易所日盘（北京时间）",
+            Self::ShanghaiNight => "上海黄金交易所夜盘（北京时间）",
+            Self::TokyoDay => "东京 JPX / OSE 日盘（东京时间）",
+            Self::TokyoNight => "东京 JPX / OSE 夜盘（东京时间）",
+            Self::India => "印度 MCX 黄金交易时段（印度时间）",
+            Self::Dubai => "迪拜 DGCX 黄金交易时段（迪拜时间）",
         }
     }
 
-    pub fn is_open(self, now: DateTime<FixedOffset>) -> bool {
-        let (start, end) = match self {
-            Self::London => (15 * 60, 24 * 60),
-            Self::NewYork => (6 * 60, 5 * 60),
-            Self::ShanghaiDay => (9 * 60, 15 * 60 + 30),
-            Self::ShanghaiNight => (20 * 60, 2 * 60 + 30),
-            Self::TokyoDay => (8 * 60, 14 * 60 + 15),
-            Self::TokyoNight => (16 * 60, 5 * 60),
-            Self::India => (11 * 60 + 30, 2 * 60),
-            Self::Dubai => (11 * 60, 3 * 60),
-        };
-        weekday_window_open(now, start, end)
+    pub fn is_open_with(self, now: DateTime<FixedOffset>, calendar: Option<&CalendarBook>) -> bool {
+        crate::schedule::session_open(self, now, calendar)
     }
 }
 
-fn weekday_window_open(now: DateTime<FixedOffset>, start_min: u32, end_min: u32) -> bool {
-    let weekday = now.weekday();
-    let mins = now.hour() * 60 + now.minute();
-    let weekday_open = !matches!(weekday, Weekday::Sat | Weekday::Sun);
-    if start_min < end_min {
-        weekday_open && mins >= start_min && mins < end_min
-    } else {
-        let evening = weekday_open && mins >= start_min;
-        let morning = matches!(
-            weekday,
-            Weekday::Tue | Weekday::Wed | Weekday::Thu | Weekday::Fri | Weekday::Sat
-        ) && mins < end_min;
-        evening || morning
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum CalendarRegion {
+    China,
+    NewYork,
+    London,
+    Tokyo,
+    India,
+    Dubai,
+}
+
+impl CalendarRegion {
+    pub const ALL: [Self; 6] = [
+        Self::China,
+        Self::NewYork,
+        Self::London,
+        Self::Tokyo,
+        Self::India,
+        Self::Dubai,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::China => "中国（上金所 / 上期所）",
+            Self::NewYork => "纽约 COMEX",
+            Self::London => "伦敦 LBMA",
+            Self::Tokyo => "东京 JPX / OSE",
+            Self::India => "印度 MCX",
+            Self::Dubai => "迪拜 DGCX",
+        }
+    }
+
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::China => "中国",
+            Self::NewYork => "纽约",
+            Self::London => "伦敦",
+            Self::Tokyo => "东京",
+            Self::India => "印度",
+            Self::Dubai => "迪拜",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MarketClosure {
+    pub date: NaiveDate,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NightClosure {
+    pub date: NaiveDate,
+    pub name: String,
+}
+
+/// A trading window in the exchange's local time. Offsets are relative to the
+/// trading date the window belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalWindow {
+    pub open_min: u16,
+    pub close_min: u16,
+    pub open_day_offset: i8,
+    pub close_day_offset: i8,
+}
+
+/// Per-date replacement for the product's usual windows. Used for exchange
+/// early closes, partial sessions and special sessions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DayOverride {
+    pub date: NaiveDate,
+    pub name: String,
+    pub windows: Vec<LocalWindow>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TradingCalendar {
+    pub region: CalendarRegion,
+    pub title: String,
+    pub source: String,
+    pub url: String,
+    #[serde(default)]
+    pub years: Vec<i32>,
+    #[serde(default)]
+    pub closures: Vec<MarketClosure>,
+    #[serde(default)]
+    pub night_closures: Vec<NightClosure>,
+    #[serde(default)]
+    pub overrides: Vec<DayOverride>,
+    #[serde(default)]
+    pub notes: Vec<String>,
+    pub fetched_at: DateTime<Local>,
+}
+
+impl Default for TradingCalendar {
+    fn default() -> Self {
+        Self {
+            region: CalendarRegion::China,
+            title: String::new(),
+            source: String::new(),
+            url: String::new(),
+            years: Vec::new(),
+            closures: Vec::new(),
+            night_closures: Vec::new(),
+            overrides: Vec::new(),
+            notes: Vec::new(),
+            fetched_at: Local::now(),
+        }
+    }
+}
+
+impl TradingCalendar {
+    pub fn years_label(&self) -> String {
+        let mut years = self.years.clone();
+        years.sort_unstable();
+        years.dedup();
+        match years.as_slice() {
+            [] => "—".to_owned(),
+            [one] => one.to_string(),
+            [first, second] if *second == *first + 1 => format!("{first}–{second}"),
+            _ => years
+                .iter()
+                .map(|year| year.to_string())
+                .collect::<Vec<_>>()
+                .join("/"),
+        }
+    }
+
+    pub fn override_for(&self, date: NaiveDate) -> Option<&DayOverride> {
+        self.overrides
+            .iter()
+            .find(|item| item.date == date && !item.windows.is_empty())
+    }
+
+    pub fn closure_name(&self, date: NaiveDate) -> Option<&str> {
+        self.closures
+            .iter()
+            .find(|closure| closure.date == date)
+            .map(|closure| closure.name.as_str())
+    }
+
+    pub fn night_closure_name(&self, date: NaiveDate) -> Option<&str> {
+        self.night_closures
+            .iter()
+            .find(|closure| closure.date == date)
+            .map(|closure| closure.name.as_str())
+    }
+
+    #[cfg(test)]
+    pub fn is_night_closed(&self, date: NaiveDate) -> bool {
+        self.night_closure_name(date).is_some()
+    }
+
+    pub fn next_closure(&self, from: NaiveDate) -> Option<&MarketClosure> {
+        self.closures
+            .iter()
+            .filter(|closure| closure.date >= from)
+            .min_by_key(|closure| closure.date)
+    }
+
+    /// Contiguous closure span starting at `start`, e.g. 2027-01-01..=2027-01-03.
+    pub fn closure_span(&self, start: NaiveDate) -> Option<(NaiveDate, NaiveDate, &str)> {
+        let name = self.closure_name(start)?;
+        let mut end = start;
+        loop {
+            let next = end + chrono::Duration::days(1);
+            if self.closure_name(next) == Some(name) {
+                end = next;
+            } else {
+                break;
+            }
+        }
+        Some((start, end, name))
+    }
+}
+
+const CALENDAR_SCHEMA: u32 = 2;
+
+/// All exchange calendars currently in use.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CalendarBook {
+    #[serde(default)]
+    pub schema: u32,
+    #[serde(default)]
+    pub calendars: BTreeMap<CalendarRegion, TradingCalendar>,
+}
+
+impl Default for CalendarBook {
+    fn default() -> Self {
+        Self {
+            schema: CALENDAR_SCHEMA,
+            calendars: BTreeMap::new(),
+        }
+    }
+}
+
+impl CalendarBook {
+    pub fn migrate(&mut self) {
+        if self.schema < CALENDAR_SCHEMA {
+            self.calendars.clear();
+            self.schema = CALENDAR_SCHEMA;
+        }
+    }
+
+    pub fn insert(&mut self, calendar: TradingCalendar) {
+        self.calendars.insert(calendar.region, calendar);
+    }
+
+    pub fn get(&self, region: CalendarRegion) -> Option<&TradingCalendar> {
+        self.calendars.get(&region)
+    }
+
+    pub fn closure_name(&self, region: CalendarRegion, date: NaiveDate) -> Option<&str> {
+        self.get(region)
+            .and_then(|calendar| calendar.closure_name(date))
+    }
+
+    pub fn night_closure_name(&self, region: CalendarRegion, date: NaiveDate) -> Option<&str> {
+        self.get(region)
+            .and_then(|calendar| calendar.night_closure_name(date))
+    }
+
+    pub fn override_for(&self, region: CalendarRegion, date: NaiveDate) -> Option<&DayOverride> {
+        self.get(region)
+            .and_then(|calendar| calendar.override_for(date))
     }
 }
 
@@ -857,6 +1036,18 @@ impl AlertEvent {
             read: false,
         }
     }
+
+    pub fn new_notice(title: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            id: new_id(),
+            alert_id: "sge-calendar".into(),
+            title: title.into(),
+            message: message.into(),
+            triggered_at: Local::now(),
+            value: 0.0,
+            read: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -913,14 +1104,43 @@ impl PricePoint {
     }
 }
 
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+const HISTORY_SCHEMA: u32 = 2;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HistoryStore {
+    #[serde(default)]
+    pub schema: u32,
+    #[serde(default)]
     pub data: BTreeMap<MarketId, Vec<PricePoint>>,
 }
 
+impl Default for HistoryStore {
+    fn default() -> Self {
+        Self {
+            schema: HISTORY_SCHEMA,
+            data: BTreeMap::new(),
+        }
+    }
+}
+
 impl HistoryStore {
+    /// Drop data written before the SGE placeholder-point fix; that cache may
+    /// still contain the bogus flat tail at the current price level.
+    pub fn migrate(&mut self) {
+        if self.schema < HISTORY_SCHEMA {
+            self.data.remove(&MarketId::Shanghai);
+            self.schema = HISTORY_SCHEMA;
+        }
+    }
+
     pub fn push(&mut self, market: MarketId, point: PricePoint) {
         if !point.price.is_finite() || point.price <= 0.0 {
+            return;
+        }
+        let now = Utc::now().timestamp();
+        // Samples stamped in the future come from padded upstream series and
+        // must never be mixed into the rendered timeline.
+        if point.ts > now {
             return;
         }
         let entry = self.data.entry(market).or_default();
@@ -929,9 +1149,14 @@ impl HistoryStore {
             .map(|last| point.ts - last.ts >= 30 || (point.price - last.price).abs() > f64::EPSILON)
             .unwrap_or(true);
         if should_push {
-            entry.push(point);
+            // Insert in order instead of appending: a late sample would otherwise
+            // sit after newer ones and break the chart's monotonic time axis.
+            match entry.binary_search_by_key(&point.ts, |p| p.ts) {
+                Ok(index) => entry[index] = point,
+                Err(index) => entry.insert(index, point),
+            }
         }
-        let cutoff = Utc::now().timestamp() - 7 * 86_400;
+        let cutoff = now - 7 * 86_400;
         entry.retain(|p| p.ts >= cutoff);
         if entry.len() > 10_080 {
             let drain = entry.len() - 10_080;
@@ -943,12 +1168,26 @@ impl HistoryStore {
         if points.is_empty() {
             return;
         }
+        let now = Utc::now().timestamp();
         let entry = self.data.entry(market).or_default();
-        entry.extend(points);
-        entry.sort_by_key(|p| p.ts);
-        entry.dedup_by_key(|p| p.ts);
-        let cutoff = Utc::now().timestamp() - 7 * 86_400;
-        entry.retain(|p| p.ts >= cutoff);
+        // Fresh history must win over cached samples at the same timestamp:
+        // an old cache may still contain placeholder points from an earlier
+        // buggy seed, and keeping those would poison the chart forever.
+        let mut merged: BTreeMap<i64, PricePoint> = entry
+            .iter()
+            .cloned()
+            .map(|point| (point.ts, point))
+            .collect();
+        for point in points {
+            if point.ts <= now && point.price.is_finite() && point.price > 0.0 {
+                merged.insert(point.ts, point);
+            }
+        }
+        let cutoff = now - 7 * 86_400;
+        *entry = merged
+            .into_values()
+            .filter(|point| point.ts >= cutoff)
+            .collect();
         if entry.len() > 10_080 {
             let drain = entry.len() - 10_080;
             entry.drain(0..drain);
@@ -956,10 +1195,17 @@ impl HistoryStore {
     }
 
     pub fn points(&self, market: MarketId, window: ChartWindow) -> Vec<PricePoint> {
-        let cutoff = Utc::now().timestamp() - window.seconds();
+        let now = Utc::now().timestamp();
+        let cutoff = now - window.seconds();
         self.data
             .get(&market)
-            .map(|points| points.iter().filter(|p| p.ts >= cutoff).cloned().collect())
+            .map(|points| {
+                points
+                    .iter()
+                    .filter(|p| p.ts >= cutoff && p.ts <= now)
+                    .cloned()
+                    .collect()
+            })
             .unwrap_or_default()
     }
 }
@@ -1043,22 +1289,158 @@ mod tests {
             .expect("valid test time")
     }
 
+    fn day(y: i32, mo: u32, d: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(y, mo, d).expect("valid test date")
+    }
+
+    fn calendar_fixture() -> CalendarBook {
+        let mut book = CalendarBook::default();
+        book.insert(TradingCalendar {
+            region: CalendarRegion::China,
+            title: "关于2027年度部分节假日休市安排的公告".into(),
+            source: "上海黄金交易所".into(),
+            url: "https://www.sge.com.cn/jjsnotice/10007722".into(),
+            years: vec![2027],
+            closures: vec![
+                MarketClosure {
+                    date: day(2027, 1, 1),
+                    name: "元旦".into(),
+                },
+                MarketClosure {
+                    date: day(2027, 1, 2),
+                    name: "元旦".into(),
+                },
+                MarketClosure {
+                    date: day(2027, 1, 3),
+                    name: "元旦".into(),
+                },
+                MarketClosure {
+                    date: day(2027, 2, 8),
+                    name: "春节".into(),
+                },
+            ],
+            night_closures: vec![
+                NightClosure {
+                    date: day(2026, 12, 31),
+                    name: "元旦".into(),
+                },
+                NightClosure {
+                    date: day(2027, 2, 5),
+                    name: "春节".into(),
+                },
+            ],
+            overrides: Vec::new(),
+            notes: Vec::new(),
+            fetched_at: Local::now(),
+        });
+        book
+    }
+
     #[test]
     fn session_windows_match_beijing_schedule() {
         // 2026-10-23 is a Friday.
-        assert!(SessionId::London.is_open(at(2026, 10, 23, 15, 0)));
-        assert!(!SessionId::London.is_open(at(2026, 10, 23, 14, 59)));
-        assert!(!SessionId::London.is_open(at(2026, 10, 24, 12, 0)));
+        assert!(SessionId::London.is_open_with(at(2026, 10, 23, 15, 0), None));
+        assert!(!SessionId::London.is_open_with(at(2026, 10, 23, 14, 59), None));
+        assert!(!SessionId::London.is_open_with(at(2026, 10, 24, 12, 0), None));
 
-        assert!(SessionId::ShanghaiDay.is_open(at(2026, 10, 23, 9, 0)));
-        assert!(!SessionId::ShanghaiDay.is_open(at(2026, 10, 23, 15, 30)));
-        assert!(SessionId::ShanghaiNight.is_open(at(2026, 10, 23, 20, 0)));
-        assert!(!SessionId::ShanghaiNight.is_open(at(2026, 10, 24, 2, 30)));
-        assert!(SessionId::ShanghaiNight.is_open(at(2026, 10, 24, 2, 29)));
+        assert!(SessionId::ShanghaiDay.is_open_with(at(2026, 10, 23, 9, 0), None));
+        assert!(!SessionId::ShanghaiDay.is_open_with(at(2026, 10, 23, 15, 30), None));
+        assert!(SessionId::ShanghaiNight.is_open_with(at(2026, 10, 23, 20, 0), None));
+        assert!(!SessionId::ShanghaiNight.is_open_with(at(2026, 10, 24, 2, 30), None));
+        assert!(SessionId::ShanghaiNight.is_open_with(at(2026, 10, 24, 2, 29), None));
 
-        assert!(SessionId::NewYork.is_open(at(2026, 10, 23, 6, 0)));
-        assert!(!SessionId::NewYork.is_open(at(2026, 10, 24, 5, 0)));
-        assert!(!SessionId::NewYork.is_open(at(2026, 10, 25, 12, 0)));
+        assert!(SessionId::NewYork.is_open_with(at(2026, 10, 23, 6, 0), None));
+        assert!(!SessionId::NewYork.is_open_with(at(2026, 10, 24, 5, 0), None));
+        assert!(!SessionId::NewYork.is_open_with(at(2026, 10, 25, 12, 0), None));
+    }
+
+    #[test]
+    fn holiday_calendar_closes_china_sessions() {
+        let cal = calendar_fixture();
+        // New Year's Day closure, including the cancelled evening before it.
+        assert!(!MarketId::Shanghai.is_open_with(at(2027, 1, 1, 10, 0), Some(&cal)));
+        assert!(!MarketId::Shanghai.is_open_with(at(2026, 12, 31, 21, 0), Some(&cal)));
+        assert!(!MarketId::Shanghai.is_open_with(at(2027, 1, 1, 1, 0), Some(&cal)));
+        // SGE Au99.99 trades continuously through the lunch period.
+        assert!(MarketId::Shanghai.is_open_with(at(2026, 12, 30, 10, 0), Some(&cal)));
+        assert!(MarketId::Shanghai.is_open_with(at(2026, 12, 30, 12, 0), Some(&cal)));
+        // Friday night runs into Saturday morning.
+        assert!(MarketId::Shanghai.is_open_with(at(2026, 12, 26, 1, 0), Some(&cal)));
+        // SHFE gold has a later night open and a lunch break.
+        assert!(MarketId::Shfe.is_open_with(at(2026, 12, 30, 21, 0), Some(&cal)));
+        assert!(!MarketId::Shfe.is_open_with(at(2026, 12, 30, 20, 30), Some(&cal)));
+        assert!(MarketId::Shfe.is_open_with(at(2026, 12, 30, 10, 20), Some(&cal)));
+        assert!(!MarketId::Shfe.is_open_with(at(2026, 12, 30, 12, 0), Some(&cal)));
+        assert!(SessionId::ShanghaiDay.is_open_with(at(2026, 12, 30, 12, 0), Some(&cal)));
+        assert!(SessionId::ShanghaiNight.is_open_with(at(2026, 12, 30, 21, 0), Some(&cal)));
+        assert!(!SessionId::ShanghaiNight.is_open_with(at(2026, 12, 31, 21, 0), Some(&cal)));
+    }
+
+    #[test]
+    fn calendar_book_migrates_legacy_cache() {
+        let mut book = CalendarBook {
+            schema: 0,
+            calendars: BTreeMap::new(),
+        };
+        book.migrate();
+        assert_eq!(book.schema, CALENDAR_SCHEMA);
+    }
+
+    #[test]
+    fn calendar_reports_contiguous_closure_span() {
+        let cal = calendar_fixture();
+        let china = cal.get(CalendarRegion::China).expect("china calendar");
+        assert_eq!(
+            china.next_closure(day(2026, 12, 31)).map(|c| c.date),
+            Some(day(2027, 1, 1))
+        );
+        let (start, end, name) = china.closure_span(day(2027, 1, 1)).expect("closure span");
+        assert_eq!(
+            (start, end, name),
+            (day(2027, 1, 1), day(2027, 1, 3), "元旦")
+        );
+    }
+
+    #[test]
+    fn foreign_exchange_calendars_close_their_sessions() {
+        let mut book = CalendarBook::default();
+        book.insert(TradingCalendar {
+            region: CalendarRegion::NewYork,
+            title: "COMEX".into(),
+            source: "test".into(),
+            url: String::new(),
+            years: vec![2026],
+            closures: vec![MarketClosure {
+                date: day(2026, 12, 25),
+                name: "Christmas Day".into(),
+            }],
+            night_closures: Vec::new(),
+            overrides: Vec::new(),
+            notes: Vec::new(),
+            fetched_at: Local::now(),
+        });
+        book.insert(TradingCalendar {
+            region: CalendarRegion::Tokyo,
+            title: "JPX".into(),
+            source: "test".into(),
+            url: String::new(),
+            years: vec![2026],
+            closures: vec![MarketClosure {
+                date: day(2026, 12, 31),
+                name: "Market holiday".into(),
+            }],
+            night_closures: Vec::new(),
+            overrides: Vec::new(),
+            notes: Vec::new(),
+            fetched_at: Local::now(),
+        });
+        // COMEX closes on Christmas Day (Chicago date), while the early
+        // Beijing hours of that date still belong to the previous session.
+        assert!(MarketId::NewYork.is_open_with(at(2026, 12, 25, 1, 0), Some(&book)));
+        assert!(!MarketId::NewYork.is_open_with(at(2026, 12, 25, 10, 0), Some(&book)));
+        assert!(!SessionId::NewYork.is_open_with(at(2026, 12, 25, 10, 0), Some(&book)));
+        assert!(!SessionId::TokyoDay.is_open_with(at(2026, 12, 31, 10, 0), Some(&book)));
+        assert!(!SessionId::TokyoNight.is_open_with(at(2026, 12, 31, 20, 0), Some(&book)));
     }
 
     #[test]
@@ -1076,7 +1458,70 @@ mod tests {
     fn market_sessions_do_not_panic() {
         let now = now_beijing();
         for m in MarketId::ALL {
-            let _ = m.is_open(now);
+            let _ = m.is_open_with(now, None);
         }
+    }
+
+    #[test]
+    fn history_store_ignores_future_and_keeps_order() {
+        let now = Utc::now().timestamp();
+        let mut store = HistoryStore::default();
+        store.seed(
+            MarketId::Shanghai,
+            vec![
+                PricePoint::new(now - 120, 760.0),
+                // Placeholder value from the padded SGE series.
+                PricePoint::new(now + 600, 751.6),
+                PricePoint::new(now - 60, 761.0),
+            ],
+        );
+        let points = store.points(MarketId::Shanghai, ChartWindow::Today);
+        assert_eq!(points.len(), 2);
+        assert!(points.windows(2).all(|pair| pair[0].ts < pair[1].ts));
+
+        // A fresh exchange seed replaces cached placeholder values at the same
+        // timestamp instead of being deduplicated away.
+        store.seed(MarketId::Shanghai, vec![PricePoint::new(now - 60, 762.5)]);
+        let points = store.points(MarketId::Shanghai, ChartWindow::Today);
+        assert_eq!(points.len(), 2);
+        assert_eq!(points.last().map(|p| p.price), Some(762.5));
+
+        // A late sample (older than the tail) is inserted in chronological order.
+        store.push(MarketId::Shanghai, PricePoint::new(now - 90, 760.5));
+        let points = store.points(MarketId::Shanghai, ChartWindow::Today);
+        assert_eq!(points.len(), 3);
+        assert_eq!(points[1].ts, now - 90);
+        assert!(points.windows(2).all(|pair| pair[0].ts < pair[1].ts));
+    }
+
+    #[test]
+    fn history_store_points_never_return_future() {
+        let now = Utc::now().timestamp();
+        let mut store = HistoryStore::default();
+        store.data.insert(
+            MarketId::Shanghai,
+            vec![
+                PricePoint::new(now + 60, 751.6),
+                PricePoint::new(now - 60, 767.2),
+            ],
+        );
+        let points = store.points(MarketId::Shanghai, ChartWindow::Today);
+        assert_eq!(points.len(), 1);
+        assert_eq!(points[0].price, 767.2);
+    }
+
+    #[test]
+    fn history_store_migrates_placeholder_cache() {
+        let mut store = HistoryStore {
+            schema: 0,
+            data: BTreeMap::from([
+                (MarketId::Shanghai, vec![PricePoint::new(1, 751.6)]),
+                (MarketId::London, vec![PricePoint::new(1, 4_000.0)]),
+            ]),
+        };
+        store.migrate();
+        assert!(!store.data.contains_key(&MarketId::Shanghai));
+        assert!(store.data.contains_key(&MarketId::London));
+        assert_eq!(store.schema, HISTORY_SCHEMA);
     }
 }

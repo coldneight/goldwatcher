@@ -3,20 +3,22 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, Datelike, Local, TimeZone, Timelike, Utc};
+use chrono::{DateTime, Datelike, Local, TimeZone, Utc};
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, FontId, Frame, Id, Layout, Margin, Pos2, Rect,
     RichText, Sense, Shape, Stroke, TextureOptions, Vec2,
 };
 
 use crate::alerts;
-use crate::data::{FeedEvent, FeedSnapshot, FeedWorker, HistoryPayload};
+use crate::data::{CalendarPayload, FeedEvent, FeedSnapshot, FeedWorker, HistoryPayload};
 use crate::model::{
     beijing_tz, fmt_num, fmt_pct, format_threshold, now_beijing, Alert, AlertMetric, AlertScope,
-    AppConfig, ChartStyle, ChartWindow, Direction, FxRates, HistoryStore, MarketId, MarketMetrics,
-    PricePoint, Quote, SessionAlert, SessionId,
+    AppConfig, CalendarBook, CalendarRegion, ChartStyle, ChartWindow, Direction, FxRates,
+    HistoryStore, MarketId, MarketMetrics, PricePoint, Quote, SessionAlert, SessionId,
+    TradingCalendar,
 };
 use crate::notify;
+use crate::schedule::{self, ProductId};
 use crate::storage::{self, Paths};
 use crate::theme;
 
@@ -235,6 +237,11 @@ pub struct GoldWatcherApp {
     fx: Option<FxRates>,
     metrics: MarketMetrics,
     history: HistoryStore,
+    calendar: CalendarBook,
+    calendar_loading: bool,
+    calendar_errors: BTreeMap<CalendarRegion, String>,
+    calendar_checked_at: Option<DateTime<Local>>,
+    calendar_notice_key: Option<String>,
     feed: FeedState,
     worker: FeedWorker,
     #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -277,9 +284,13 @@ impl GoldWatcherApp {
         let paths = Paths::discover();
         let mut config = storage::load_config(&paths);
         sanitize_config(&mut config);
+        let calendar = storage::load_calendar(&paths).unwrap_or_default();
         let mut history = storage::load_history(&paths);
+        let now_ts = Utc::now().timestamp();
         history.data.retain(|_, points| {
-            points.retain(|p| p.price.is_finite() && p.price > 0.0);
+            points.retain(|p| p.price.is_finite() && p.price > 0.0 && p.ts <= now_ts);
+            points.sort_by_key(|p| p.ts);
+            points.dedup_by_key(|p| p.ts);
             !points.is_empty()
         });
         alerts::reset_conditions(&mut config.alerts);
@@ -322,7 +333,7 @@ impl GoldWatcherApp {
         let now = now_beijing();
         let session_states = SessionId::ALL
             .into_iter()
-            .map(|session| (session, session.is_open(now)))
+            .map(|session| (session, session.is_open_with(now, Some(&calendar))))
             .collect();
 
         let mut requested_history = BTreeSet::new();
@@ -340,6 +351,11 @@ impl GoldWatcherApp {
             fx: None,
             metrics: MarketMetrics::default(),
             history,
+            calendar,
+            calendar_loading: true,
+            calendar_errors: BTreeMap::new(),
+            calendar_checked_at: None,
+            calendar_notice_key: None,
             feed: FeedState::default(),
             worker,
             #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -394,6 +410,7 @@ impl GoldWatcherApp {
             match event {
                 FeedEvent::Snapshot(snapshot) => self.apply_snapshot(ctx, snapshot),
                 FeedEvent::History(payload) => self.apply_history(payload),
+                FeedEvent::Calendar(payload) => self.apply_calendar(payload),
             }
         }
     }
@@ -528,7 +545,7 @@ impl GoldWatcherApp {
         let now = now_beijing();
         let mut fired: Vec<(crate::model::AlertEvent, bool, bool)> = Vec::new();
         for session in SessionId::ALL {
-            let open = session.is_open(now);
+            let open = session.is_open_with(now, Some(&self.calendar));
             let Some(previous) = self.session_states.insert(session, open) else {
                 continue;
             };
@@ -661,6 +678,69 @@ impl GoldWatcherApp {
                     payload.market.short_name()
                 ));
             }
+        }
+    }
+
+    fn apply_calendar(&mut self, payload: CalendarPayload) {
+        self.calendar_loading = false;
+        self.calendar_checked_at = Some(payload.fetched_at);
+        if std::env::var_os("GOLDWATCHER_DEBUG").is_some() {
+            let synced = payload
+                .results
+                .iter()
+                .filter(|(_, result)| result.is_ok())
+                .count();
+            eprintln!("[calendar] synced={}/{}", synced, payload.results.len());
+            for (region, result) in &payload.results {
+                if let Err(err) = result {
+                    eprintln!("[calendar] {region:?} failed: {err}");
+                }
+            }
+        }
+        let mut changed = false;
+        let mut any_success = false;
+        for (region, result) in payload.results {
+            match result {
+                Ok(calendar) => {
+                    let region_changed = self.calendar.get(region).is_none_or(|old| {
+                        old.title != calendar.title
+                            || old.source != calendar.source
+                            || old.years != calendar.years
+                            || old.closures != calendar.closures
+                            || old.night_closures != calendar.night_closures
+                    });
+                    changed |= region_changed;
+                    self.calendar.insert(calendar);
+                    self.calendar_errors.remove(&region);
+                    any_success = true;
+                }
+                Err(err) => {
+                    self.calendar_errors.insert(region, err);
+                }
+            }
+        }
+        // Re-evaluate open/closed states from scratch so a holiday notice does
+        // not look like a real session transition.
+        if changed {
+            self.session_states.clear();
+        }
+        if let Some((key, message)) = calendar_notice(&self.calendar, now_beijing()) {
+            if self.calendar_notice_key.as_deref() != Some(key.as_str()) {
+                self.calendar_notice_key = Some(key);
+                self.toasts.push(Toast {
+                    event: crate::model::AlertEvent::new_notice("休市提醒", message),
+                    expires: Instant::now() + Duration::from_secs(15),
+                });
+                if self.toasts.len() > 3 {
+                    let drain = self.toasts.len() - 3;
+                    self.toasts.drain(0..drain);
+                }
+            }
+        } else {
+            self.calendar_notice_key = None;
+        }
+        if any_success {
+            let _ = storage::save_calendar(&self.paths, &self.calendar);
         }
     }
 
@@ -935,7 +1015,7 @@ impl GoldWatcherApp {
     fn header(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             let logo = egui::load::SizedTexture::new(self.logo.id(), Vec2::splat(42.0));
-            ui.add(egui::Image::from_texture(logo).corner_radius(11));
+            ui.add(egui::Image::from_texture(logo).corner_radius(2));
             ui.add_space(4.0);
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 1.0;
@@ -1120,6 +1200,13 @@ impl GoldWatcherApp {
                 ui.label(RichText::new("· 降级").size(10.0).color(theme::GOLD))
                     .on_hover_text(warning);
             }
+            if let Some((message, color)) = active_calendar_message(&self.calendar, now_beijing()) {
+                ui.label(
+                    RichText::new(format!("· {message}"))
+                        .size(10.0)
+                        .color(color),
+                );
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.label(theme::tiny("行情仅供参考，不构成投资建议"));
                 ui.label(theme::tiny(format!("下次刷新 {remaining}s")));
@@ -1180,7 +1267,7 @@ impl GoldWatcherApp {
     fn hero(&mut self, ui: &mut egui::Ui) {
         let market = self.config.selected_market;
         let quote = self.quotes.get(&market).cloned();
-        let open = market.is_open(now_beijing());
+        let open = market.is_open_with(now_beijing(), Some(&self.calendar));
         let points = self.history.points(market, ChartWindow::Hour1);
 
         ui.horizontal(|ui| {
@@ -1361,18 +1448,18 @@ impl GoldWatcherApp {
                     } else {
                         Color32::TRANSPARENT
                     };
-                    painter.rect_filled(rect.shrink2(Vec2::new(0.0, 2.0)), 10.0, bg);
+                    painter.rect_filled(rect.shrink2(Vec2::new(0.0, 2.0)), 2.0, bg);
                     if is_selected {
                         painter.rect_filled(
                             Rect::from_min_size(
                                 Pos2::new(rect.left(), rect.top() + 11.0),
-                                Vec2::new(2.5, row_h - 22.0),
+                                Vec2::new(3.0, row_h - 22.0),
                             ),
-                            2.0,
-                            theme::GOLD,
+                            0.0,
+                            theme::market_accent(market),
                         );
                     }
-                    let open = market.is_open(now_beijing());
+                    let open = market.is_open_with(now_beijing(), Some(&self.calendar));
                     painter.circle_filled(
                         Pos2::new(rect.left() + 12.0, rect.center().y - 6.0),
                         2.6,
@@ -1490,7 +1577,7 @@ impl GoldWatcherApp {
 
     fn center_column(&mut self, ui: &mut egui::Ui, width: f32, height: f32) {
         let metrics_h = 88.0;
-        let sessions_h = 72.0;
+        let sessions_h = 120.0;
         let gaps = 24.0;
         let available = (height - metrics_h - sessions_h - gaps).max(300.0);
         let width_cap = (width * 0.80).clamp(420.0, 650.0);
@@ -1559,7 +1646,7 @@ impl GoldWatcherApp {
                             theme::BORDER_SOFT
                         },
                     ))
-                    .corner_radius(7);
+                    .corner_radius(2);
                     if ui.add(btn).clicked() {
                         chosen = window;
                     }
@@ -1684,7 +1771,7 @@ impl GoldWatcherApp {
         if plot.width() < 100.0 || plot.height() < 50.0 {
             return;
         }
-        painter.rect_filled(rect, 10.0, theme::alpha(theme::SURFACE_2, 45));
+        painter.rect_filled(rect, 2.0, theme::alpha(theme::SURFACE_2, 45));
 
         if points.len() < 2 {
             draw_empty_chart(&painter, plot);
@@ -1897,13 +1984,13 @@ impl GoldWatcherApp {
             Pos2::new(plot.right() + 3.0, last_y - 8.0),
             Vec2::new(58.0, 16.0),
         );
-        painter.rect_filled(badge, 4.0, price_color);
+        painter.rect_filled(badge, 2.0, price_color);
         painter.text(
             badge.center(),
             Align2::CENTER_CENTER,
             market.fmt_price(last_price),
             FontId::monospace(8.0),
-            Color32::from_rgb(12, 17, 23),
+            theme::BG,
         );
 
         // Style legend.
@@ -2024,7 +2111,7 @@ impl GoldWatcherApp {
                         pos.x = pointer.x - box_w - 14.0;
                     }
                     let box_rect = Rect::from_min_size(pos, Vec2::new(box_w, box_h));
-                    painter.rect_filled(box_rect, 7.0, theme::alpha(theme::SURFACE_3, 248));
+                    painter.rect_filled(box_rect, 2.0, theme::alpha(theme::SURFACE_3, 248));
                     painter.rect_stroke(
                         box_rect,
                         CornerRadius::same(7),
@@ -2135,38 +2222,74 @@ impl GoldWatcherApp {
 
     fn sessions_card(&mut self, ui: &mut egui::Ui) {
         let now = now_beijing();
+        let calendar = self.calendar.clone();
+        let calendar_errors = self.calendar_errors.clone();
+        let calendar_loading = self.calendar_loading;
+        let calendar_checked = self.calendar_checked_at;
+        let selected_market = self.config.selected_market;
+        let mut retry_calendar = false;
+        let calendar_ref = &calendar;
         let sessions = [
-            ("伦敦", "15:00–24:00", MarketId::London.is_open(now)),
-            ("纽约", "06:00–05:00", MarketId::NewYork.is_open(now)),
+            (
+                "伦敦",
+                schedule::beijing_range_today(ProductId::LbmaGold, now, Some(calendar_ref)),
+                SessionId::London.is_open_with(now, Some(calendar_ref)),
+                region_holiday_note(calendar_ref, CalendarRegion::London, now),
+            ),
+            (
+                "纽约",
+                schedule::beijing_range_today(ProductId::ComexGc, now, Some(calendar_ref)),
+                SessionId::NewYork.is_open_with(now, Some(calendar_ref)),
+                region_holiday_note(calendar_ref, CalendarRegion::NewYork, now),
+            ),
             (
                 "上海",
-                "09:00–15:30 / 20:00–02:30",
-                MarketId::Shanghai.is_open(now),
+                schedule::beijing_range_today(ProductId::SgeAu9999, now, Some(calendar_ref)),
+                SessionId::ShanghaiDay.is_open_with(now, Some(calendar_ref))
+                    || SessionId::ShanghaiNight.is_open_with(now, Some(calendar_ref)),
+                region_holiday_note(calendar_ref, CalendarRegion::China, now),
             ),
             (
                 "东京",
-                "08:00–14:15 / 16:00–05:00",
-                session_range_open(now, 8 * 60, 14 * 60 + 15)
-                    || session_range_open(now, 16 * 60, 5 * 60),
+                schedule::beijing_range_today(ProductId::JpxGold, now, Some(calendar_ref)),
+                SessionId::TokyoDay.is_open_with(now, Some(calendar_ref))
+                    || SessionId::TokyoNight.is_open_with(now, Some(calendar_ref)),
+                region_holiday_note(calendar_ref, CalendarRegion::Tokyo, now),
             ),
             (
                 "印度",
-                "11:30–02:00",
-                session_range_open(now, 11 * 60 + 30, 2 * 60),
+                schedule::beijing_range_today(ProductId::McxGold, now, Some(calendar_ref)),
+                SessionId::India.is_open_with(now, Some(calendar_ref)),
+                region_holiday_note(calendar_ref, CalendarRegion::India, now),
             ),
             (
                 "迪拜",
-                "11:00–03:00",
-                session_range_open(now, 11 * 60, 3 * 60),
+                schedule::beijing_range_today(ProductId::DgcxGold, now, Some(calendar_ref)),
+                SessionId::Dubai.is_open_with(now, Some(calendar_ref)),
+                region_holiday_note(calendar_ref, CalendarRegion::Dubai, now),
             ),
         ];
+        let selected_region = market_region(selected_market);
+        let status = calendar_status_text(
+            calendar.calendars.len(),
+            CalendarRegion::ALL.len(),
+            &calendar_errors,
+            calendar_loading,
+        );
+        let book_tooltip = calendar_book_tooltip(
+            calendar_ref,
+            &calendar_errors,
+            selected_region,
+            calendar_checked,
+        );
 
         theme::card_tight().show(ui, |ui| {
             ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 2.0;
             ui.label(theme::tiny("全球时段 · 北京时间"));
             ui.add_space(2.0);
             ui.columns(6, |columns| {
-                for (index, (name, range, open)) in sessions.into_iter().enumerate() {
+                for (index, (name, range, open, holiday_note)) in sessions.into_iter().enumerate() {
                     let ui = &mut columns[index];
                     let color = if open { theme::GREEN } else { theme::FAINT };
                     ui.vertical(|ui| {
@@ -2187,13 +2310,41 @@ impl GoldWatcherApp {
                         );
                     })
                     .response
-                    .on_hover_text(format!(
-                        "{name}交易时段（北京时间）：{range}\n当前{}",
-                        if open { "开市" } else { "休市" }
-                    ));
+                    .on_hover_text({
+                        let mut tooltip = format!(
+                            "{name}交易时段（北京时间）：{range}\n当前{}",
+                            if open { "开市" } else { "休市" }
+                        );
+                        if let Some(note) = &holiday_note {
+                            tooltip.push('\n');
+                            tooltip.push_str(note);
+                        }
+                        tooltip
+                    });
                 }
             });
+            ui.add_space(3.0);
+            theme::divider(ui);
+            ui.horizontal(|ui| {
+                let (dot, _) = ui.allocate_exact_size(Vec2::splat(5.0), Sense::hover());
+                ui.painter().circle_filled(dot.center(), 2.5, status.1);
+                ui.label(RichText::new(&status.0).size(9.5).color(status.1))
+                    .on_hover_text(book_tooltip);
+                if !calendar_errors.is_empty() && ui.add(theme::tiny_button("重试")).clicked() {
+                    retry_calendar = true;
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let (text, color) = suspension_summary(calendar_ref, selected_region, now);
+                    ui.label(RichText::new(text).size(9.5).color(color));
+                });
+            });
         });
+
+        if retry_calendar {
+            self.calendar_loading = true;
+            self.calendar_errors.clear();
+            self.worker.fetch_calendar();
+        }
     }
 
     fn right_column(&mut self, ui: &mut egui::Ui, _width: f32, height: f32, drawer: bool) {
@@ -2404,6 +2555,7 @@ impl GoldWatcherApp {
                         alert,
                         confirm.as_deref() == Some(alert.id.as_str()),
                         now,
+                        Some(&self.calendar),
                     ) {
                         actions.push(action);
                     }
@@ -2417,13 +2569,17 @@ impl GoldWatcherApp {
 
     fn session_templates(&mut self, ui: &mut egui::Ui) {
         let mut add: Option<(SessionId, bool, bool)> = None;
-        if template_button(ui, "纽约 COMEX 开 / 收盘", "06:00 开盘 · 次日 05:00 收盘") {
+        if template_button(
+            ui,
+            "纽约 COMEX 开 / 收盘",
+            "17:00 开盘 · 次日 16:00 收盘（芝加哥时间）",
+        ) {
             add = Some((SessionId::NewYork, true, true));
         }
         if template_button(ui, "上海日盘开盘", "09:00 开盘提醒 · 北京时间") {
             add = Some((SessionId::ShanghaiDay, true, false));
         }
-        if template_button(ui, "伦敦盘收盘", "24:00 收盘提醒 · 北京时间") {
+        if template_button(ui, "伦敦盘收盘", "17:00 收盘提醒 · 伦敦时间") {
             add = Some((SessionId::London, false, true));
         }
         if template_button(ui, "上海夜盘开 / 收盘", "20:00 开盘 · 次日 02:30 收盘") {
@@ -2549,7 +2705,7 @@ impl GoldWatcherApp {
                     Frame::new()
                         .fill(theme::SURFACE_2)
                         .stroke(Stroke::new(1.0_f32, theme::BORDER_SOFT))
-                        .corner_radius(10)
+                        .corner_radius(2)
                         .inner_margin(Margin::symmetric(11, 9))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
@@ -2903,13 +3059,13 @@ impl GoldWatcherApp {
                             );
                         }
                     });
-                let open = editor.session.is_open(now);
+                let open = editor.session.is_open_with(now, Some(&self.calendar));
                 ui.horizontal(|ui| {
                     let color = if open { theme::GREEN } else { theme::FAINT };
                     let (dot, _) = ui.allocate_exact_size(Vec2::splat(5.0), Sense::hover());
                     ui.painter().circle_filled(dot.center(), 2.5, color);
                     ui.label(theme::tiny(format!(
-                        "{} · 当前{} · {}（北京时间）",
+                        "{} · 当前{} · {}",
                         editor.session.description(),
                         if open { "开市" } else { "休市" },
                         editor.session.schedule_text()
@@ -2976,7 +3132,7 @@ impl GoldWatcherApp {
                         close = true;
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(theme::tiny("时段边界按北京时间近似计算"));
+                        ui.label(theme::tiny("时段边界按交易所当地时间计算，自动处理夏令时"));
                     });
                 });
             });
@@ -3191,7 +3347,7 @@ impl GoldWatcherApp {
                     Frame::new()
                         .fill(theme::alpha(theme::SURFACE_3, 248))
                         .stroke(Stroke::new(1.0_f32, theme::alpha(theme::GOLD, 140)))
-                        .corner_radius(12)
+                        .corner_radius(2)
                         .inner_margin(Margin::symmetric(13, 10))
                         .show(ui, |ui| {
                             ui.set_width(304.0);
@@ -3331,7 +3487,7 @@ fn alert_card(
             theme::alpha(theme::SURFACE_2, 130)
         })
         .stroke(Stroke::new(1.0_f32, border))
-        .corner_radius(11)
+        .corner_radius(2)
         .inner_margin(Margin::symmetric(12, 10))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -3400,7 +3556,7 @@ fn alert_card(
                                     RichText::new("删除").size(11.0).color(theme::RED),
                                 )
                                 .fill(theme::alpha(theme::RED, 25))
-                                .corner_radius(7),
+                                .corner_radius(2),
                             )
                             .clicked()
                         {
@@ -3427,15 +3583,312 @@ fn alert_card(
     action
 }
 
+fn market_region(market: MarketId) -> CalendarRegion {
+    match market {
+        MarketId::London => CalendarRegion::London,
+        MarketId::NewYork => CalendarRegion::NewYork,
+        MarketId::Shanghai | MarketId::ShanghaiTd | MarketId::Shfe => CalendarRegion::China,
+    }
+}
+
+fn active_calendar_events(
+    calendar: &CalendarBook,
+    now: DateTime<chrono::FixedOffset>,
+) -> Vec<(CalendarRegion, &'static str, String)> {
+    let mut events = Vec::new();
+    for region in CalendarRegion::ALL {
+        let state = schedule::region_state(region, now, Some(calendar));
+        if let Some(reason) = state.reason {
+            if !state.open && !state.partial {
+                events.push((region, "day", reason));
+            }
+        }
+        if !state.open && !events.iter().any(|(item, _, _)| *item == region) {
+            let local_date = schedule::region_local_date(region, now);
+            if calendar.override_for(region, local_date).is_none() {
+                if let Some(name) = calendar.closure_name(region, local_date) {
+                    events.push((region, "day", name.to_owned()));
+                }
+            }
+        }
+        if region == CalendarRegion::China && !events.iter().any(|(item, _, _)| *item == region) {
+            let local_date = schedule::region_local_date(region, now);
+            if let Some(name) = calendar.night_closure_name(region, local_date) {
+                events.push((region, "night", name.to_owned()));
+            }
+        }
+    }
+    events
+}
+
+fn calendar_event_message(events: &[(CalendarRegion, &'static str, String)]) -> String {
+    events
+        .iter()
+        .map(|(region, kind, name)| match *kind {
+            "day" => format!("{}休市（{name}）", region.short_label()),
+            _ => format!("{}今晚无夜市交易（{name}）", region.short_label()),
+        })
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
+fn active_calendar_message(
+    calendar: &CalendarBook,
+    now: DateTime<chrono::FixedOffset>,
+) -> Option<(String, Color32)> {
+    let events = active_calendar_events(calendar, now);
+    if events.is_empty() {
+        return None;
+    }
+    let color = if events.iter().any(|(_, kind, _)| *kind == "day") {
+        theme::RED
+    } else {
+        theme::ORANGE
+    };
+    Some((calendar_event_message(&events), color))
+}
+
+fn calendar_notice(
+    calendar: &CalendarBook,
+    now: DateTime<chrono::FixedOffset>,
+) -> Option<(String, String)> {
+    let events = active_calendar_events(calendar, now);
+    if events.is_empty() {
+        return None;
+    }
+    let key = events
+        .iter()
+        .map(|(region, kind, name)| {
+            format!(
+                "{}-{kind}-{region:?}-{name}",
+                schedule::region_local_date(*region, now)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("|");
+    Some((key, calendar_event_message(&events)))
+}
+
+fn region_holiday_note(
+    calendar: &CalendarBook,
+    region: CalendarRegion,
+    now: DateTime<chrono::FixedOffset>,
+) -> Option<String> {
+    let state = schedule::region_state(region, now, Some(calendar));
+    if let Some(reason) = state.reason {
+        if state.partial {
+            return Some(format!("部分时段休市：{reason}"));
+        }
+        if !state.open {
+            return Some(format!("今日休市：{reason}"));
+        }
+    }
+    let local_date = schedule::region_local_date(region, now);
+    if !state.open {
+        if let Some(name) = calendar.closure_name(region, local_date) {
+            if calendar.override_for(region, local_date).is_none() {
+                return Some(format!("今日休市：{name}"));
+            }
+        }
+    }
+    if state.open {
+        if let Some(override_day) = calendar.override_for(region, local_date) {
+            return Some(format!("今日时段例外：{}", override_day.name));
+        }
+    }
+    if region == CalendarRegion::China {
+        if let Some(name) = calendar.night_closure_name(region, local_date) {
+            return Some(format!("今晚无夜市交易：{name}"));
+        }
+    }
+    None
+}
+
+fn calendar_status_text(
+    synced: usize,
+    total: usize,
+    errors: &BTreeMap<CalendarRegion, String>,
+    loading: bool,
+) -> (String, Color32) {
+    if synced >= total && errors.is_empty() {
+        (format!("休市日历 {synced}/{total} · 已同步"), theme::GREEN)
+    } else if synced == 0 && loading {
+        ("休市日历同步中".to_owned(), theme::MUTED)
+    } else if errors.is_empty() {
+        (format!("休市日历 {synced}/{total} · 同步中"), theme::MUTED)
+    } else {
+        (format!("休市日历 {synced}/{total} · 部分失败"), theme::RED)
+    }
+}
+
+fn calendar_book_tooltip(
+    calendar: &CalendarBook,
+    errors: &BTreeMap<CalendarRegion, String>,
+    selected_region: CalendarRegion,
+    checked_at: Option<DateTime<Local>>,
+) -> String {
+    let mut tooltip = String::new();
+    for region in CalendarRegion::ALL {
+        match calendar.get(region) {
+            Some(item) => {
+                let mut line = format!(
+                    "{} {} · {} · {} 天休市",
+                    region.label(),
+                    item.years_label(),
+                    item.source,
+                    item.closures.len()
+                );
+                if !item.night_closures.is_empty() {
+                    line.push_str(&format!(" / {} 晚无夜盘", item.night_closures.len()));
+                }
+                if !item.overrides.is_empty() {
+                    line.push_str(&format!(" / {} 个时段例外", item.overrides.len()));
+                }
+                tooltip.push_str(&line);
+                tooltip.push('\n');
+            }
+            None => {
+                if let Some(err) = errors.get(&region) {
+                    tooltip.push_str(&format!("{}：未同步（{err}）\n", region.label()));
+                } else {
+                    tooltip.push_str(&format!("{}：同步中\n", region.label()));
+                }
+            }
+        }
+    }
+    if let Some(item) = calendar.get(selected_region) {
+        tooltip.push_str(&format!(
+            "\n{}休市安排（{}）：\n{}\n",
+            selected_region.label(),
+            item.title,
+            holiday_overview(item)
+        ));
+        if !item.notes.is_empty() {
+            tooltip.push_str(&format!("说明：{}\n", item.notes.join("；")));
+        }
+        tooltip.push_str(&format!("来源：{}\n", item.url));
+    }
+    tooltip.push_str(&format!(
+        "最近校验：{}",
+        checked_at
+            .map(|time| time.format("%m-%d %H:%M").to_string())
+            .unwrap_or_else(|| "—".to_owned())
+    ));
+    tooltip
+}
+
+fn suspension_summary(
+    calendar: &CalendarBook,
+    region: CalendarRegion,
+    now: DateTime<chrono::FixedOffset>,
+) -> (String, Color32) {
+    let Some(selected) = calendar.get(region) else {
+        return ("休市消息未同步".to_owned(), theme::FAINT);
+    };
+    let state = schedule::region_state(region, now, Some(calendar));
+    if let Some(reason) = state.reason {
+        if state.partial {
+            return (format!("部分时段休市 · {reason}"), theme::ORANGE);
+        }
+        if !state.open {
+            return (format!("今日休市 · {reason}"), theme::RED);
+        }
+    }
+    let local_date = schedule::region_local_date(region, now);
+    if !state.open {
+        if let Some(name) = selected.closure_name(local_date) {
+            if selected.override_for(local_date).is_none() {
+                return (format!("今日休市 · {name}"), theme::RED);
+            }
+        }
+    }
+    if state.open {
+        if let Some(override_day) = selected.override_for(local_date) {
+            return (format!("今日时段例外 · {}", override_day.name), theme::GOLD);
+        }
+    }
+    if region == CalendarRegion::China {
+        if let Some(name) = selected.night_closure_name(local_date) {
+            return (format!("今晚无夜市交易 · {name}"), theme::ORANGE);
+        }
+    }
+    if matches!(
+        local_date.weekday(),
+        chrono::Weekday::Sat | chrono::Weekday::Sun
+    ) {
+        return ("周末休市".to_owned(), theme::MUTED);
+    }
+    if let Some(next) = selected.next_closure(local_date) {
+        if let Some((start, end, name)) = selected.closure_span(next.date) {
+            return if start == end {
+                (
+                    format!("下次休市 {} · {}", start.format("%m-%d"), name),
+                    theme::GOLD,
+                )
+            } else {
+                (
+                    format!(
+                        "下次休市 {}–{} · {}",
+                        start.format("%m-%d"),
+                        end.format("%m-%d"),
+                        name
+                    ),
+                    theme::GOLD,
+                )
+            };
+        }
+    }
+    ("年内无后续休市".to_owned(), theme::MUTED)
+}
+
+fn holiday_overview(calendar: &TradingCalendar) -> String {
+    let mut spans = Vec::new();
+    let mut index = 0;
+    while index < calendar.closures.len() {
+        let closure = &calendar.closures[index];
+        let mut end = closure.date;
+        let mut next = index + 1;
+        while next < calendar.closures.len()
+            && calendar.closures[next].name == closure.name
+            && calendar.closures[next].date == end + chrono::Duration::days(1)
+        {
+            end = calendar.closures[next].date;
+            next += 1;
+        }
+        spans.push(if closure.date == end {
+            format!("{} {}", closure.name, closure.date.format("%m-%d"))
+        } else {
+            format!(
+                "{} {}–{}",
+                closure.name,
+                closure.date.format("%m-%d"),
+                end.format("%m-%d")
+            )
+        });
+        index = next;
+    }
+    let nights: Vec<String> = calendar
+        .night_closures
+        .iter()
+        .map(|closure| closure.date.format("%m-%d").to_string())
+        .collect();
+    let mut overview = spans.join("；");
+    if !nights.is_empty() {
+        overview.push_str(&format!("\n夜盘休市：{}", nights.join("、")));
+    }
+    overview
+}
+
 fn session_alert_card(
     ui: &mut egui::Ui,
     alert: &SessionAlert,
     confirm_delete: bool,
     now: DateTime<chrono::FixedOffset>,
+    calendar: Option<&CalendarBook>,
 ) -> Option<SessionAction> {
     let mut action = None;
     let mut enabled = alert.enabled;
-    let open = alert.session.is_open(now);
+    let open = alert.session.is_open_with(now, calendar);
     let status_color = if !alert.enabled {
         theme::FAINT
     } else if open {
@@ -3450,7 +3903,7 @@ fn session_alert_card(
             theme::alpha(theme::SURFACE_2, 130)
         })
         .stroke(Stroke::new(1.0_f32, theme::BORDER_SOFT))
-        .corner_radius(11)
+        .corner_radius(2)
         .inner_margin(Margin::symmetric(12, 10))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -3476,7 +3929,7 @@ fn session_alert_card(
             });
             ui.label(
                 RichText::new(format!(
-                    "{} · {}（北京时间）",
+                    "{} · {}",
                     alert.watch_text(),
                     alert.session.schedule_text()
                 ))
@@ -3522,7 +3975,7 @@ fn session_alert_card(
                                     RichText::new("删除").size(11.0).color(theme::RED),
                                 )
                                 .fill(theme::alpha(theme::RED, 25))
-                                .corner_radius(7),
+                                .corner_radius(2),
                             )
                             .clicked()
                         {
@@ -3583,7 +4036,7 @@ fn tab_button(ui: &mut egui::Ui, text: &str, selected: bool) -> bool {
             theme::BORDER_SOFT
         },
     ))
-    .corner_radius(7);
+    .corner_radius(2);
     ui.add(button).clicked()
 }
 
@@ -3591,7 +4044,7 @@ fn template_button(ui: &mut egui::Ui, title: &str, subtitle: &str) -> bool {
     let response = Frame::new()
         .fill(theme::alpha(theme::SURFACE_2, 210))
         .stroke(Stroke::new(1.0_f32, theme::BORDER_SOFT))
-        .corner_radius(9)
+        .corner_radius(2)
         .inner_margin(Margin::symmetric(10, 7))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -3720,7 +4173,7 @@ fn style_button(ui: &mut egui::Ui, style: ChartStyle, selected: bool) -> bool {
             theme::BORDER_SOFT
         },
     ))
-    .corner_radius(6);
+    .corner_radius(2);
     ui.add(button).on_hover_text(style.description()).clicked()
 }
 
@@ -3782,26 +4235,6 @@ fn dashed_line(painter: &egui::Painter, from: Pos2, to: Pos2, color: Color32) {
             ],
             stroke,
         );
-    }
-}
-
-fn session_range_open(now: DateTime<chrono::FixedOffset>, start_min: u32, end_min: u32) -> bool {
-    let weekday = now.weekday();
-    let mins = now.hour() * 60 + now.minute();
-    let is_weekday = !matches!(weekday, chrono::Weekday::Sat | chrono::Weekday::Sun);
-    if start_min < end_min {
-        is_weekday && (start_min..=end_min).contains(&mins)
-    } else {
-        let evening = is_weekday && mins >= start_min;
-        let morning = matches!(
-            weekday,
-            chrono::Weekday::Tue
-                | chrono::Weekday::Wed
-                | chrono::Weekday::Thu
-                | chrono::Weekday::Fri
-                | chrono::Weekday::Sat
-        ) && mins <= end_min;
-        evening || morning
     }
 }
 

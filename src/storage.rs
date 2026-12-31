@@ -5,12 +5,13 @@ use std::path::{Path, PathBuf};
 
 use directories::ProjectDirs;
 
-use crate::model::{AppConfig, HistoryStore};
+use crate::model::{AppConfig, CalendarBook, HistoryStore};
 
 #[derive(Debug, Clone)]
 pub struct Paths {
     pub config_file: PathBuf,
     pub history_file: PathBuf,
+    pub calendar_file: PathBuf,
     pub config_dir: PathBuf,
     pub data_dir: PathBuf,
 }
@@ -31,6 +32,7 @@ impl Paths {
         Self {
             config_file: config_dir.join("config.json"),
             history_file: data_dir.join("history.json"),
+            calendar_file: data_dir.join("calendar.json"),
             config_dir,
             data_dir,
         }
@@ -76,7 +78,9 @@ pub fn load_history(paths: &Paths) -> HistoryStore {
     let Ok(text) = fs::read_to_string(&paths.history_file) else {
         return HistoryStore::default();
     };
-    serde_json::from_str(&text).unwrap_or_default()
+    let mut history: HistoryStore = serde_json::from_str(&text).unwrap_or_default();
+    history.migrate();
+    history
 }
 
 pub fn save_history(paths: &Paths, history: &HistoryStore) -> Result<(), String> {
@@ -84,6 +88,20 @@ pub fn save_history(paths: &Paths, history: &HistoryStore) -> Result<(), String>
         .ensure()
         .map_err(|e| format!("创建数据目录失败：{e}"))?;
     atomic_write_json(&paths.history_file, history)
+}
+
+pub fn load_calendar(paths: &Paths) -> Option<CalendarBook> {
+    let text = fs::read_to_string(&paths.calendar_file).ok()?;
+    let mut calendar: CalendarBook = serde_json::from_str(&text).ok()?;
+    calendar.migrate();
+    Some(calendar)
+}
+
+pub fn save_calendar(paths: &Paths, calendar: &CalendarBook) -> Result<(), String> {
+    paths
+        .ensure()
+        .map_err(|e| format!("创建数据目录失败：{e}"))?;
+    atomic_write_json(&paths.calendar_file, calendar)
 }
 
 fn atomic_write_json<T: serde::Serialize>(path: &Path, value: &T) -> Result<(), String> {
@@ -206,6 +224,7 @@ mod tests {
         let paths = Paths {
             config_file: dir.join("config.json"),
             history_file: dir.join("history.json"),
+            calendar_file: dir.join("calendar.json"),
             config_dir: dir.clone(),
             data_dir: dir.clone(),
         };

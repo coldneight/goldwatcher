@@ -13,7 +13,7 @@
 
 ## 下载
 
-- [GitHub Releases](https://github.com/coldneight/goldwatcher/releases) 提供 Linux x86_64 与 Windows x86_64 的 v0.1.1 压缩包。
+- [GitHub Releases](https://github.com/coldneight/goldwatcher/releases) 提供 Linux x86_64 与 Windows x86_64 的 v0.2.0 压缩包。
 - Linux 包内附 `install.sh`，Windows 包内附 `install.ps1`，用于创建桌面快捷方式。
 - 也可以从源码构建，见下文。
 
@@ -28,26 +28,27 @@
 - **价格告警**：任一市场「价格」或「日涨跌幅」高于 / 低于阈值
 - **价差告警**：COMEX 基差、上海金溢价、USD/CNY 汇率
 - **开收盘提醒**：伦敦、纽约、上海日盘 / 夜盘、东京日盘 / 夜盘、印度、迪拜，可选择开盘、收盘或两者
+- **多交易所休市日历**：启动时同步中国、纽约、伦敦、东京、印度、迪拜六个市场的休市安排，自动应用节假日休市、无夜盘、提前收盘和分时段休市，并在界面提示今日休市 / 今晚无夜市交易
 - **提醒方式**：桌面系统通知、窗口闪烁请求、应用内浮层；支持重复提醒与冷却时间
 - **本地持久化**：告警、触发记录和历史走势写入本地 JSON，重启自动恢复
 - **系统托盘**：Linux / Windows 托盘图标，可显示窗口、立即刷新、退出
 - **开机自启**：Linux 写入 XDG autostart；Windows 写入当前用户注册表 Run 项
-- **中文界面与内置图标**：深色金色主题，随程序打包中文字体，窗口 / 托盘 / 桌面图标一致
+- **中文界面与内置图标**：石墨灰 + 酸性荧光主题，随程序打包中文字体，窗口 / 托盘 / 桌面图标一致
 
 ## 覆盖市场
 
-| 市场 | 标的 | 单位 | 时段（北京时间，参考） |
+| 市场 | 标的 | 单位 | 时段（交易所当地时间） |
 |---|---|---|---|
-| 伦敦 | 现货黄金 XAU/USD | 美元/盎司 | 周一至周五，全天 |
-| 纽约 | COMEX 黄金 GC | 美元/盎司 | 06:00–次日 05:00 |
-| 上海黄金交易所 | 上海金 Au99.99 | 元/克 | 09:00–15:30 / 20:00–次日 02:30 |
-| 上海黄金交易所 | 黄金 T+D | 元/克 | 09:00–15:30 / 20:00–次日 02:30 |
-| 上海期货交易所 | 沪金主力 AU | 元/克 | 09:00–15:30 / 21:00–次日 02:30 |
+| 伦敦 | 现货黄金 XAU/USD | 美元/盎司 | 周一至周五 24 小时（现货报价）；伦敦盘参考 08:00–17:00 |
+| 纽约 | COMEX 黄金 GC | 美元/盎司 | 17:00–次日 16:00（芝加哥时间） |
+| 上海黄金交易所 | 上海金 Au99.99 | 元/克 | 09:00–15:30 / 20:00–次日 02:30（北京时间） |
+| 上海黄金交易所 | 黄金 T+D | 元/克 | 09:00–15:30 / 20:00–次日 02:30（北京时间） |
+| 上海期货交易所 | 沪金主力 AU | 元/克 | 09:00–11:30 / 13:30–15:00 / 21:00–次日 02:30（北京时间） |
 | 全球参考 | 美元/人民币 | CNY | 每日更新 |
 
-界面底部的「全球时段」额外展示伦敦、纽约、上海、东京、印度、迪拜的开市 / 休市状态。
+界面底部的「全球时段」额外展示伦敦、纽约、上海、东京、印度、迪拜的开市 / 休市状态，并显示休市日历同步进度。时段按交易所当地时间和 IANA 时区计算，会自动处理纽约、伦敦夏令时；展示时换算成北京时间。各市场的休市安排会在启动时同步，每 6 小时刷新一次；缓存写入本地，离线时继续使用上次结果。
 
-> 交易时段为公开资料整理的近似值，不处理节假日、夏令时切换和交易所临时调整。开收盘提醒仅作为看盘辅助。
+> 休市与时段引擎会应用全日休市、夜盘取消、COMEX 提前收盘、MCX 分时段休市和特别交易时段。仍以交易所公告为准：DGCX 的品种级临时通知、上期所独立公告与上金所公告的差异、交易所临时调整可能未被自动覆盖。开收盘提醒仅作为看盘辅助。
 
 ## 告警规则
 
@@ -78,6 +79,12 @@
 | [Gold-API](https://gold-api.com/) | 伦敦金秒级现货 | 免费、无需 Key，响应含源时间戳 |
 | [新浪财经](https://finance.sina.com.cn/) | 五市场多标的行情、伦敦/纽约分钟线 | 需携带 Referer，批量请求延迟低 |
 | [上海黄金交易所](https://www.sge.com.cn/) | 上海金 Au99.99 分钟线 | 公开图表接口，可能延时 |
+| [上海黄金交易所](https://www.sge.com.cn/jjsnotice) | 中国黄金市场休市日历 | 同步年度节假日休市公告与无夜盘安排 |
+| [Markets Open](https://marketsopen.today/comex) | COMEX / CME 休市日历 | CC BY 4.0，数据基于 CME 官方交易时间 |
+| [GOV.UK](https://www.gov.uk/bank-holidays) | 伦敦银行假日 | 英国政府公开银行假日数据 |
+| [JPX](https://www.jpx.co.jp/derivatives/rules/holidaytrading/) | 东京衍生品休市日历 | 官方祝日取引实施日页面 |
+| [AION Analytics India](https://github.com/AION-Analytics-India/aion-indian-market-calendar) / [MCX](https://www.mcxindia.com/) | 印度 MCX 休市与分时段日历 | AION 对 MCX 官方通告的汇编（MIT，含分时段与特别时段）优先，失败时回退到 MCX 官方交易假日页面 |
+| [DGCX](https://www.dgcx.ae/dgcx/exchange-holidays) | 迪拜 DGCX 休市日历 | 官方页面优先，失败时回退到内置规则（新年 / 耶稣受难日 / 圣诞节） |
 | [ExchangeRate-API](https://www.exchangerate-api.com/) | USD/CNY、USD/JPY、USD/INR | 免费开放汇率，每日更新 |
 
 - 两个行情源通过独立线程**并发抓取**，合并时比较数据源时间戳，优先采用更新的报价。
@@ -137,10 +144,10 @@ cargo build --release
 
 ## 存储位置
 
-| 平台 | 配置 | 历史走势 |
-|---|---|---|
-| Linux | `~/.config/goldwatcher/config.json` | `~/.local/share/goldwatcher/history.json` |
-| Windows | 当前用户 AppData 下的 GoldWatcher 配置目录 | 当前用户 AppData 下的 GoldWatcher 数据目录 |
+| 平台 | 配置 | 历史走势 | 休市日历 |
+|---|---|---|---|
+| Linux | `~/.config/goldwatcher/config.json` | `~/.local/share/goldwatcher/history.json` | `~/.local/share/goldwatcher/calendar.json` |
+| Windows | 当前用户 AppData 下的 GoldWatcher 配置目录 | 当前用户 AppData 下的 GoldWatcher 数据目录 | 当前用户 AppData 下的 GoldWatcher 数据目录 |
 
 也可以在「设置 → 数据与存储」直接打开配置目录。配置采用临时文件 + 原子重命名写入；损坏的配置会重命名备份后回退默认值。
 
@@ -151,10 +158,11 @@ src/
   main.rs      窗口入口、图标、eframe 配置
   app.rs       三栏界面、走势图、告警与设置弹窗
   data.rs      并发行情抓取、解析、后台刷新线程
+  schedule.rs  产品级时区交易时段与例外调度
   model.rs     市场/报价/告警/开收盘提醒/配置模型
   alerts.rs    价格告警穿越、重复与冷却评估
   storage.rs   配置与历史持久化、开机自启
-  theme.rs     深色金色主题与字体
+  theme.rs     石墨灰 / 酸性工业风主题与字体
   tray.rs      Linux / Windows 系统托盘
   notify.rs    桌面通知
 assets/        图标、字体、界面截图

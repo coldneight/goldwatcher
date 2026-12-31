@@ -7,6 +7,7 @@ mod app;
 mod data;
 mod model;
 mod notify;
+mod schedule;
 mod storage;
 mod theme;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
