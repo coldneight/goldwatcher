@@ -13,7 +13,7 @@
 
 ## 下载
 
-- [GitHub Releases](https://github.com/coldneight/goldwatcher/releases) 提供 Linux x86_64 与 Windows x86_64 的 v0.2.0 压缩包。
+- [GitHub Releases v0.2.0](https://github.com/coldneight/goldwatcher/releases/tag/v0.2.0) 提供 Linux x86_64 与 Windows x86_64 的压缩包，更新说明见 [RELEASE_NOTES_v0.2.0.md](RELEASE_NOTES_v0.2.0.md)。
 - Linux 包内附 `install.sh`，Windows 包内附 `install.ps1`，用于创建桌面快捷方式。
 - 也可以从源码构建，见下文。
 
